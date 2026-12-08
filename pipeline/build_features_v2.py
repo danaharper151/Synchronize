@@ -798,7 +798,6 @@ def write_subsets(matrix: pd.DataFrame, out_dir: Path, prefix: str = ''):
     # with a retained feature carrying the same information more
     # interpretably; keeping both would split importance between them.
     REDUNDANT = {
-        'ketogenic_ratio',
         'overnight_hours_since',   # r=0.999 with hour_of_day
         'exercise_duration_min',   # r=1.000 with is_hiit_day (60 vs 23 min)
         'meal_count_4h',           # r=0.985 with is_fasted_4h
