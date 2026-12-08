@@ -101,51 +101,69 @@ class DexcomSyncManager(
         }
     }
 
-    // ── Full historical sync (first run) ──────────────────────
+    // ── Full historical sync (chunked: Dexcom allows ≤30 days per /egvs call) ──
 
     suspend fun syncFullHistory(): Result<Int> {
         return try {
             val token = authManager.getValidAccessToken()
                 ?: return Result.failure(Exception("Not authenticated — reauthorization required"))
 
-            // Get available data range first
             val rangeResponse = api.getDataRange("Bearer $token")
-            val startDate = rangeResponse.egvs?.start?.systemTime
-                ?: isoFormatter.format(
-                    Instant.now().minusSeconds(90 * 24 * 60 * 60L)
+
+            val rangeStart: Instant = parseIsoToMs(rangeResponse.egvs?.start?.systemTime)
+                ?.let { Instant.ofEpochMilli(it) }
+                ?: Instant.now().minusSeconds(90 * 24 * 60 * 60L)
+
+            // End at the last EGV (not "now"), plus a minute so the final reading is included
+            val rangeEnd: Instant = (parseIsoToMs(rangeResponse.egvs?.end?.systemTime)
+                ?.let { Instant.ofEpochMilli(it).plusSeconds(60) }
+                ?: Instant.now())
+                .let { if (it.isAfter(Instant.now())) Instant.now() else it }
+
+            android.util.Log.d("DexcomSync", "range $rangeStart -> $rangeEnd")
+
+            val windowLength = java.time.Duration.ofDays(29)
+            var windowStart = rangeStart
+            var total = 0
+
+            while (windowStart.isBefore(rangeEnd)) {
+                val windowEnd = minOf(windowStart.plus(windowLength), rangeEnd)
+
+                val response = api.getEgvs(
+                    authorization = "Bearer $token",
+                    startDate     = isoFormatter.format(windowStart),
+                    endDate       = isoFormatter.format(windowEnd)
                 )
-            val endDate = isoFormatter.format(Instant.now())
 
-            android.util.Log.d("DexcomSync", "range $startDate -> $endDate")
+                val records = response.records ?: emptyList()
+                val readings = records.mapNotNull { record ->
+                    val glucoseValue = record.value ?: return@mapNotNull null
+                    val systemTimeMs = parseIsoToMs(record.systemTime)
+                        ?: return@mapNotNull null
 
-            val response = api.getEgvs(
-                authorization = "Bearer $token",
-                startDate     = startDate,
-                endDate       = endDate
-            )
+                    GlucoseReading(
+                        subjectId        = Constants.SUBJECT_ID,
+                        deviceTimestamp  = systemTimeMs,
+                        receiveTimestamp = System.currentTimeMillis(),
+                        glucoseMgDl      = glucoseValue,
+                        trend            = record.trend ?: "NONE",
+                        trendRate        = record.trendRate,
+                        transmitterId    = record.transmitterId,
+                        displayOnly      = record.status != null
+                    )
+                }
 
-            val records = response.records ?: emptyList()
-            val readings = records.mapNotNull { record ->
-                val glucoseValue = record.value ?: return@mapNotNull null
-                val systemTimeMs = parseIsoToMs(record.systemTime)
-                    ?: return@mapNotNull null
+                if (readings.isNotEmpty()) repository.insertGlucoseReadings(readings)
+                total += readings.size
 
-                GlucoseReading(
-                    subjectId        = Constants.SUBJECT_ID,
-                    deviceTimestamp  = systemTimeMs,
-                    receiveTimestamp = System.currentTimeMillis(),
-                    glucoseMgDl      = glucoseValue,
-                    trend            = record.trend ?: "NONE",
-                    trendRate        = record.trendRate,
-                    transmitterId    = record.transmitterId,
-                    displayOnly      = record.status != null
-                )
+                android.util.Log.d("DexcomSync",
+                    "window $windowStart -> $windowEnd: ${readings.size} readings")
+
+                windowStart = windowEnd
             }
 
-            repository.insertGlucoseReadings(readings)
             authManager.saveLastSyncTime(System.currentTimeMillis())
-
-            Result.success(readings.size)
+            Result.success(total)
 
         } catch (e: retrofit2.HttpException) {
             val body = e.response()?.errorBody()?.string()
@@ -156,7 +174,6 @@ class DexcomSyncManager(
             Result.failure(e)
         }
     }
-
 
     // ── Helper: parse ISO 8601 string to epoch ms ─────────────
 
